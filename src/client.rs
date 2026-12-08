@@ -406,6 +406,9 @@ impl Client {
                         let n = if direct { 0 } else { 1 };
                         log::info!("direct_failures updated to {}", n);
                         interface.get_lch().write().unwrap().set_direct_failure(n);
+                        if n > 0 {
+                            crate::retest_nat_type("direct_failure");
+                        }
                     }
                 }
                 Ok((x.0, x.1))
@@ -463,6 +466,13 @@ impl Client {
                 false,
             ));
         }
+
+        let lan_addrs = if !interface.is_force_relay() && Config::get_socks().is_none() && !use_ws()
+        {
+            crate::lan::get_lan_direct_addrs_for_peer(peer)
+        } else {
+            Vec::new()
+        };
 
         let other_server = interface.get_lch().read().unwrap().other_server.clone();
         let (peer, other_server, key, token) = if let Some((a, b, c)) = other_server.as_ref() {
@@ -552,49 +562,82 @@ impl Client {
             servers.clone(),
             contained,
         );
-        // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
-        // punch is off — it would reach `connect()` with nothing to try and just open a second
-        // relay.
-        if interface.is_force_relay()
-            || (udp.0.is_none() && !has_webrtc_offerer)
-            || !tcp_punch_allowed()
-        {
-            return fut.await;
-        }
-        let preferred_fut = fut.boxed();
-        // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
-        // TCP punching closes the rendezvous socket before binding a new connection to the same
-        // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
-        // The preferred request retains its own socket for WebRTC signaling.
-        let fallback_fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface,
-            (None, None),
-            None,
-            None,
-            None,
-            rendezvous_server,
-            servers,
-            contained,
-        )
-        .boxed();
-        if has_webrtc_offerer {
-            return race_transports_prefer_webrtc(
-                preferred_fut,
-                vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
-                |result| result.0 .1,
+        let rendezvous_fut = async move {
+            if interface.is_force_relay()
+                || (udp.0.is_none() && !has_webrtc_offerer)
+                || !tcp_punch_allowed()
+            {
+                return fut.await;
+            }
+            let preferred_fut = fut.boxed();
+            // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
+            // TCP punching closes the rendezvous socket before binding a new connection to the same
+            // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
+            // The preferred request retains its own socket for WebRTC signaling.
+            let fallback_fut = Self::_start_inner(
+                peer.to_owned(),
+                key.to_owned(),
+                token.to_owned(),
+                conn_type,
+                interface,
+                (None, None),
+                None,
+                None,
+                None,
+                rendezvous_server,
+                servers,
+                contained,
             )
-            .await;
+            .boxed();
+            if has_webrtc_offerer {
+                return race_transports_prefer_webrtc(
+                    preferred_fut,
+                    vec![fallback_fut],
+                    Self::relay_fallback_delay_ms(),
+                    |result| result.0 .1,
+                )
+                .await;
+            }
+            let connect_futures = vec![preferred_fut, fallback_fut];
+            match select_ok(connect_futures).await {
+                Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
+                Err(e) => Err(e),
+            }
         }
-        let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
+        .boxed();
+
+        if lan_addrs.is_empty() {
+            return rendezvous_fut.await;
+        }
+        let peer_owned = peer.to_owned();
+        let lan_fut = async move {
+            let start = Instant::now();
+            let mut futs = Vec::with_capacity(lan_addrs.len());
+            for addr in lan_addrs {
+                futs.push(
+                    async move {
+                        let conn = connect_tcp_local(addr, None, 1500).await?;
+                        Ok::<_, hbb_common::anyhow::Error>((conn, addr))
+                    }
+                    .boxed(),
+                );
+            }
+            let (conn, addr) = select_ok(futs).await?.0;
+            crate::lan::record_lan_direct_success(&peer_owned, addr.ip());
+            let my_nat_type = crate::get_nat_type(0).await;
+            log::info!(
+                "punch_stats: nat_type=local:{}/peer:UNKNOWN_NAT udp_port=0 result=lan_direct est_ms={} punch_type=LAN",
+                my_nat_type,
+                start.elapsed().as_millis(),
+            );
+            Ok(((conn, true, None, None, "LAN"), (0, "".to_owned()), false))
+        }
+        .boxed();
+        let res = match select_ok(vec![lan_fut, rendezvous_fut]).await {
+            Ok(conn) => Ok(conn.0),
             Err(e) => Err(e),
-        }
+        };
+        res
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -842,12 +885,19 @@ impl Client {
         log::info!("rendezvous server: {}", rendezvous_server);
         let mut socket = socket?;
         let mut my_addr = socket.local_addr();
+        let prev_local_ip = Config::get_option("local-ip-addr");
+        let cur_local_ip = my_addr.ip().to_string();
+        if !prev_local_ip.is_empty() && !my_addr.ip().is_loopback() && prev_local_ip != cur_local_ip
+        {
+            crate::retest_nat_type("network_changed");
+        }
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
         // Ordered candidate relays from hbbs (relay-geo), probed only if this
         // side ends up initiating a relayed connection. Empty on old servers.
         let mut relay_candidates: Vec<String> = Vec::new();
         let mut peer_addr = Config::get_any_listen_addr(true);
+        let mut peer_local_addrs: Vec<SocketAddr> = Vec::new();
         let mut peer_nat_type = NatType::UNKNOWN_NAT;
         let my_nat_type = crate::get_nat_type(100).await;
         let mut is_local = false;
@@ -1029,6 +1079,15 @@ impl Client {
                             relay_server = ph.relay_server;
                             relay_candidates = ph.relay_servers;
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
+                            for encoded in &ph.local_addrs {
+                                let candidate = AddrMangle::decode(encoded);
+                                if candidate.port() > 0
+                                    && candidate != peer_addr
+                                    && !peer_local_addrs.contains(&candidate)
+                                {
+                                    peer_local_addrs.push(candidate);
+                                }
+                            }
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();
@@ -1382,6 +1441,7 @@ impl Client {
             Self::connect(
                 my_addr,
                 peer_addr,
+                peer_local_addrs,
                 &peer,
                 signed_id_pk,
                 &relay_server,
@@ -1412,6 +1472,7 @@ impl Client {
     async fn connect(
         local_addr: SocketAddr,
         peer: SocketAddr,
+        peer_local_addrs: Vec<SocketAddr>,
         peer_id: &str,
         signed_id_pk: Vec<u8>,
         relay_server: &str,
@@ -1443,37 +1504,23 @@ impl Client {
         // guard's drop. Disarmed only once WebRTC is the confirmed winning, secured transport.
         let mut webrtc_guard = webrtc_offerer.map(OffererGuard::new);
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
-        let mut connect_timeout = 0;
-        const MIN: u64 = 1000;
-        if is_local || peer_nat_type == NatType::SYMMETRIC {
-            connect_timeout = MIN;
+        let resolved_my_nat = if my_nat_type == NatType::UNKNOWN_NAT as i32
+            && !is_local
+            && peer_nat_type == NatType::ASYMMETRIC
+            && !relay_server.is_empty()
+        {
+            crate::get_nat_type(100).await
         } else {
-            if relay_server.is_empty() {
-                connect_timeout = CONNECT_TIMEOUT;
-            } else {
-                if peer_nat_type == NatType::ASYMMETRIC {
-                    let mut my_nat_type = my_nat_type;
-                    if my_nat_type == NatType::UNKNOWN_NAT as i32 {
-                        my_nat_type = crate::get_nat_type(100).await;
-                    }
-                    if my_nat_type == NatType::ASYMMETRIC as i32 {
-                        connect_timeout = CONNECT_TIMEOUT;
-                        if direct_failures > 0 {
-                            connect_timeout = punch_time_used * 6;
-                        }
-                    } else if my_nat_type == NatType::SYMMETRIC as i32 {
-                        connect_timeout = MIN;
-                    }
-                }
-                if connect_timeout == 0 {
-                    let n = if direct_failures > 0 { 3 } else { 6 };
-                    connect_timeout = punch_time_used * (n as u64);
-                }
-            }
-            if connect_timeout < MIN {
-                connect_timeout = MIN;
-            }
-        }
+            my_nat_type
+        };
+        let connect_timeout = compute_connect_timeout(
+            is_local,
+            peer_nat_type,
+            resolved_my_nat,
+            relay_server,
+            punch_time_used,
+            direct_failures,
+        );
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
@@ -1481,14 +1528,43 @@ impl Client {
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
         if allow_tcp_punch {
-            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
-            direct_futures.push(
-                async move {
-                    let conn = fut.await?;
-                    Ok((conn, None, "TCP", true))
+            if is_local {
+                let mut candidates = vec![peer];
+                for addr in peer_local_addrs {
+                    if !candidates.contains(&addr) {
+                        candidates.push(addr);
+                    }
                 }
-                .boxed(),
-            );
+                for addr in crate::lan::get_lan_direct_addrs_for_peer(peer_id) {
+                    if !candidates.contains(&addr) {
+                        candidates.push(addr);
+                    }
+                }
+                let peer_id_owned = peer_id.to_owned();
+                for addr in candidates {
+                    let pid = peer_id_owned.clone();
+                    // Do not bind to `local_addr` (the hbbs socket's interface/port) on LAN:
+                    // letting the OS pick the source route avoids multi-NIC / port-reuse failures.
+                    let fut = connect_tcp_local(addr, None, connect_timeout);
+                    direct_futures.push(
+                        async move {
+                            let conn = fut.await?;
+                            crate::lan::record_lan_direct_success(&pid, addr.ip());
+                            Ok((conn, None, "LAN", true))
+                        }
+                        .boxed(),
+                    );
+                }
+            } else {
+                let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
+                direct_futures.push(
+                    async move {
+                        let conn = fut.await?;
+                        Ok((conn, None, "TCP", true))
+                    }
+                    .boxed(),
+                );
+            }
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
             direct_futures.push(
@@ -1669,15 +1745,7 @@ impl Client {
             my_nat_type,
             peer_nat_type,
             udp_nat_port_used,
-            if direct {
-                match typ {
-                    "UDP" => "udp_direct",
-                    "WebRTC" => "webrtc",
-                    _ => "tcp_direct",
-                }
-            } else {
-                "relay"
-            },
+            punch_stats_result(direct, typ),
             start.elapsed().as_millis(),
             punch_type
         );
@@ -5942,5 +6010,130 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+}
+
+/// Compute the direct connection attempt timeout in milliseconds.
+/// `is_local` uses a 3000ms LAN handshake window, separate from `SYMMETRIC` (1000ms).
+pub(crate) fn compute_connect_timeout(
+    is_local: bool,
+    peer_nat_type: NatType,
+    my_nat_type: i32,
+    relay_server: &str,
+    punch_time_used: u64,
+    direct_failures: i32,
+) -> u64 {
+    const MIN: u64 = 1000;
+    const LOCAL_CONNECT_TIMEOUT: u64 = 3000;
+    if is_local {
+        return LOCAL_CONNECT_TIMEOUT;
+    }
+    if peer_nat_type == NatType::SYMMETRIC {
+        return MIN;
+    }
+    if relay_server.is_empty() {
+        return CONNECT_TIMEOUT;
+    }
+    let mut connect_timeout = 0;
+    if peer_nat_type == NatType::ASYMMETRIC {
+        if my_nat_type == NatType::ASYMMETRIC as i32 {
+            connect_timeout = if direct_failures > 0 {
+                punch_time_used * 6
+            } else {
+                CONNECT_TIMEOUT
+            };
+        } else if my_nat_type == NatType::SYMMETRIC as i32 {
+            connect_timeout = MIN;
+        }
+    }
+    if connect_timeout == 0 {
+        let n = if direct_failures > 0 { 3 } else { 6 };
+        connect_timeout = punch_time_used * n;
+    }
+    connect_timeout.max(MIN)
+}
+
+/// Map `(direct, typ)` to the `punch_stats:` result label.
+pub(crate) fn punch_stats_result(direct: bool, typ: &str) -> &'static str {
+    if !direct {
+        return "relay";
+    }
+    match typ {
+        "LAN" => "lan_direct",
+        "UDP" => "udp_direct",
+        "WebRTC" => "webrtc",
+        _ => "tcp_direct",
+    }
+}
+
+#[cfg(test)]
+mod punch_lan_tests {
+    use super::*;
+    use hbb_common::{
+        rendezvous_proto::{FetchLocalAddr, LocalAddr, PunchHoleResponse},
+        AddrMangle,
+    };
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn test_is_local_timeout_separated_from_symmetric() {
+        assert_eq!(
+            compute_connect_timeout(true, NatType::SYMMETRIC, NatType::SYMMETRIC as i32, "relay:21117", 50, 0),
+            3000
+        );
+        assert_eq!(
+            compute_connect_timeout(false, NatType::SYMMETRIC, NatType::ASYMMETRIC as i32, "relay:21117", 50, 0),
+            1000
+        );
+        assert_eq!(
+            compute_connect_timeout(false, NatType::ASYMMETRIC, NatType::ASYMMETRIC as i32, "relay:21117", 50, 0),
+            CONNECT_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn test_punch_stats_result_labels() {
+        assert_eq!(punch_stats_result(true, "LAN"), "lan_direct");
+        assert_eq!(punch_stats_result(true, "UDP"), "udp_direct");
+        assert_eq!(punch_stats_result(true, "WebRTC"), "webrtc");
+        assert_eq!(punch_stats_result(true, "TCP"), "tcp_direct");
+        assert_eq!(punch_stats_result(false, "Relay"), "relay");
+        assert_eq!(punch_stats_result(false, "WebRTC"), "relay");
+    }
+
+    #[test]
+    fn test_same_intranet_proto_roundtrip() {
+        let fla = FetchLocalAddr {
+            webrtc_sdp_offer: "offer-sdp".to_owned(),
+            ..Default::default()
+        };
+        let fla_dec = FetchLocalAddr::parse_from_bytes(&fla.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(fla_dec.webrtc_sdp_offer, "offer-sdp");
+
+        let cand1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 50001);
+        let cand2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 50001);
+        let la = LocalAddr {
+            webrtc_sdp_answer: "answer-sdp".to_owned(),
+            local_addrs: vec![
+                AddrMangle::encode(cand1).into(),
+                AddrMangle::encode(cand2).into(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let la_dec = LocalAddr::parse_from_bytes(&la.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(la_dec.webrtc_sdp_answer, "answer-sdp");
+        assert_eq!(la_dec.local_addrs.len(), 2);
+        assert_eq!(AddrMangle::decode(&la_dec.local_addrs[0]), cand1);
+        assert_eq!(AddrMangle::decode(&la_dec.local_addrs[1]), cand2);
+
+        let mut phr = PunchHoleResponse {
+            local_addrs: vec![AddrMangle::encode(cand1).into()].into(),
+            ..Default::default()
+        };
+        phr.set_is_local(true);
+        let phr_dec = PunchHoleResponse::parse_from_bytes(&phr.write_to_bytes().unwrap()).unwrap();
+        assert!(phr_dec.is_local());
+        assert_eq!(AddrMangle::decode(&phr_dec.local_addrs[0]), cand1);
     }
 }

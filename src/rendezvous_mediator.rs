@@ -766,6 +766,23 @@ impl RendezvousMediator {
             fla.control_permissions.clone().into_option(),
             fla.controlled_context.clone().into_option(),
         );
+        let webrtc_sdp_answer = if !fla.webrtc_sdp_offer.is_empty() && !Config::is_proxy() {
+            self.spawn_webrtc_answerer(
+                &fla.webrtc_sdp_offer,
+                fla.socket_addr.clone().into(),
+                false,
+                server.clone(),
+                addr,
+                meta.clone(),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                log::warn!("failed to create intranet WebRTC answer: {}", err);
+                String::new()
+            })
+        } else {
+            String::new()
+        };
         if peer_addr_v6.port() > 0 && !relay {
             socket_addr_v6 = start_ipv6(
                 peer_addr_v6,
@@ -783,6 +800,7 @@ impl RendezvousMediator {
                     server.clone(),
                     relay_server.clone(),
                     socket_addr_v6.clone(),
+                    webrtc_sdp_answer.clone(),
                     meta.clone(),
                 )
                 .await
@@ -801,7 +819,7 @@ impl RendezvousMediator {
             true,
             true,
             socket_addr_v6,
-            String::new(),
+            webrtc_sdp_answer,
             meta,
         )
         .await
@@ -813,6 +831,7 @@ impl RendezvousMediator {
         server: ServerPtr,
         relay_server: String,
         socket_addr_v6: bytes::Bytes,
+        webrtc_sdp_answer: String,
         meta: ConnectionMeta,
     ) -> ResultType<()> {
         let peer_addr = AddrMangle::decode(&fla.socket_addr);
@@ -833,6 +852,13 @@ impl RendezvousMediator {
         // we saw invalid local_addr while using proxy, local_addr.ip() == "::1"
         let local_addr: SocketAddr =
             format!("{}:{}", local_addr.ip(), local_addr.port()).parse()?;
+        let mut local_addrs: Vec<bytes::Bytes> = Vec::new();
+        for ip in crate::lan::get_local_lan_ipv4_candidates() {
+            let candidate = SocketAddr::new(std::net::IpAddr::V4(ip), local_addr.port());
+            if candidate != local_addr {
+                local_addrs.push(AddrMangle::encode(candidate).into());
+            }
+        }
         let mut msg_out = Message::new();
         msg_out.set_local_addr(LocalAddr {
             id: Config::get_id(),
@@ -841,6 +867,8 @@ impl RendezvousMediator {
             relay_server,
             version: crate::VERSION.to_owned(),
             socket_addr_v6,
+            webrtc_sdp_answer,
+            local_addrs: local_addrs.into(),
             ..Default::default()
         });
         let bytes = msg_out.write_to_bytes()?;
@@ -857,7 +885,8 @@ impl RendezvousMediator {
     /// — connection setup belongs in the detached task below.
     async fn spawn_webrtc_answerer(
         &self,
-        ph: &PunchHole,
+        webrtc_sdp_offer: &str,
+        return_route: bytes::Bytes,
         relay_only_ice: bool,
         server: ServerPtr,
         peer_addr: SocketAddr,
@@ -873,10 +902,9 @@ impl RendezvousMediator {
             return Ok(String::new());
         };
         let mut stream =
-            WebRTCStream::new(&ph.webrtc_sdp_offer, relay_only_ice, CONNECT_TIMEOUT).await?;
+            WebRTCStream::new(webrtc_sdp_offer, relay_only_ice, CONNECT_TIMEOUT).await?;
         let answer = stream.local_endpoint().to_owned();
         let session_key = stream.session_key().to_owned();
-        let return_route = ph.socket_addr.clone();
 
         // A duplicate PunchHole (the offerer re-sends the same request across punch attempts)
         // resolves to the SESSIONS-cached stream. `take_local_ice_rx` yields the receiver
@@ -1069,7 +1097,8 @@ impl RendezvousMediator {
             && (!webrtc_relay_only || WebRTCStream::has_turn_server());
         let webrtc_sdp_answer = if webrtc_viable {
             self.spawn_webrtc_answerer(
-                &ph,
+                &ph.webrtc_sdp_offer,
+                ph.socket_addr.clone().into(),
                 webrtc_relay_only,
                 server.clone(),
                 peer_addr,

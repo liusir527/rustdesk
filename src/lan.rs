@@ -350,3 +350,154 @@ async fn handle_received_peers(mut rx: UnboundedReceiver<config::DiscoveryPeer>)
     crate::flutter_ffi::main_load_lan_peers();
     Ok(())
 }
+
+static RECENT_LAN_DIRECT_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, Vec<IpAddr>>>,
+> = std::sync::OnceLock::new();
+
+fn recent_lan_cache() -> &'static std::sync::Mutex<HashMap<String, Vec<IpAddr>>> {
+    RECENT_LAN_DIRECT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Record a successful LAN direct connection address for `peer_id` so subsequent
+/// ID-based connections can probe it immediately.
+pub fn record_lan_direct_success(peer_id: &str, ip: IpAddr) {
+    if peer_id.is_empty() || ip.is_loopback() {
+        return;
+    }
+    if let Ok(mut cache) = recent_lan_cache().lock() {
+        let entry = cache.entry(peer_id.to_owned()).or_default();
+        entry.retain(|x| *x != ip);
+        entry.insert(0, ip);
+        entry.truncate(4);
+    }
+}
+
+/// Return deduplicated `ip:21118` (`RELAY_PORT + 1`) socket addresses for `peer_id`
+/// from the in-memory recent LAN direct cache and persisted `LanPeers`.
+pub fn get_lan_direct_addrs_for_peer(peer_id: &str) -> Vec<SocketAddr> {
+    if peer_id.is_empty() {
+        return Vec::new();
+    }
+    let port = (config::RELAY_PORT + 1) as u16;
+    let mut addrs = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(cache) = recent_lan_cache().lock() {
+        if let Some(ips) = cache.get(peer_id) {
+            for &ip in ips {
+                if seen.insert(ip) {
+                    addrs.push(SocketAddr::new(ip, port));
+                }
+            }
+        }
+    }
+
+    let peers = config::LanPeers::load().peers;
+    // Prefer online entries first, then offline cached entries.
+    for online_only in [true, false] {
+        for peer in &peers {
+            if peer.id == peer_id && peer.online == online_only {
+                for ip_str in peer.ip_mac.keys() {
+                    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                        if !ip.is_loopback() && seen.insert(ip) {
+                            addrs.push(SocketAddr::new(ip, port));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    addrs
+}
+
+/// Return true if the interface name belongs to a virtual/TUN/VPN adapter.
+pub fn is_virtual_or_tun_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "lo", "utun", "tun", "tap", "ppp", "wg", "tailscale", "docker", "br-", "veth", "virbr",
+        "vmnet", "vboxnet", "zt", "ham", "clash", "mihomo", "sing-box",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p) || lower.contains(p))
+}
+
+/// Return true if `ip` is not a valid physical-LAN private IPv4 candidate
+/// (excludes non-private, loopback, link-local 169.254.0.0/16, CGNAT 100.64.0.0/10,
+/// and benchmark/Clash fake-ip 198.18.0.0/15).
+pub fn is_excluded_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
+    let is_fake_ip = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    !ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || is_cgnat || is_fake_ip
+}
+
+/// Filter and prioritize physical LAN private IPv4 candidates from `(if_name, ip, has_gateway)` tuples.
+pub fn filter_lan_ipv4_candidates(candidates: &[(String, Ipv4Addr, bool)]) -> Vec<Ipv4Addr> {
+    let mut with_gw = Vec::new();
+    let mut without_gw = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (name, ip, has_gw) in candidates {
+        if is_virtual_or_tun_interface(name) || is_excluded_lan_ipv4(*ip) {
+            continue;
+        }
+        if seen.insert(*ip) {
+            if *has_gw {
+                with_gw.push(*ip);
+            } else {
+                without_gw.push(*ip);
+            }
+        }
+    }
+    with_gw.extend(without_gw);
+    with_gw
+}
+
+/// Collect local physical-NIC private IPv4 candidates, filtering out loopback,
+/// link-local, 198.18.0.0/15, and virtual/TUN interfaces.
+pub fn get_local_lan_ipv4_candidates() -> Vec<Ipv4Addr> {
+    #[cfg(not(target_os = "ios"))]
+    {
+        let mut raw = Vec::new();
+        for interface in default_net::get_interfaces() {
+            let has_gw = interface.gateway.is_some();
+            for ipv4 in &interface.ipv4 {
+                raw.push((interface.name.clone(), ipv4.addr, has_gw));
+            }
+        }
+        filter_lan_ipv4_candidates(&raw)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_filter_lan_ipv4_candidates_excludes_virtual_and_prioritizes_gateway() {
+        let input = vec![
+            ("lo0".to_owned(), Ipv4Addr::new(127, 0, 0, 1), false),
+            ("utun3".to_owned(), Ipv4Addr::new(198, 18, 0, 1), false),
+            ("utun4".to_owned(), Ipv4Addr::new(10, 0, 0, 2), true),
+            ("docker0".to_owned(), Ipv4Addr::new(172, 17, 0, 1), false),
+            ("en1".to_owned(), Ipv4Addr::new(169, 254, 10, 5), false),
+            ("tailscale0".to_owned(), Ipv4Addr::new(100, 64, 1, 2), false),
+            ("eth1".to_owned(), Ipv4Addr::new(192, 168, 50, 10), false),
+            ("en0".to_owned(), Ipv4Addr::new(192, 168, 1, 88), true),
+            ("en0".to_owned(), Ipv4Addr::new(192, 168, 1, 88), true), // duplicate
+            ("eth0".to_owned(), Ipv4Addr::new(8, 8, 8, 8), true),       // public
+        ];
+        let out = filter_lan_ipv4_candidates(&input);
+        assert_eq!(
+            out,
+            vec![
+                Ipv4Addr::new(192, 168, 1, 88),
+                Ipv4Addr::new(192, 168, 50, 10),
+            ]
+        );
+    }
+}

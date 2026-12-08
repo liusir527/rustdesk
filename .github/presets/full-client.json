@@ -6,7 +6,9 @@
     "api-server": "",
     "key": "bJS1n4CiPh++CuqizpHqK8yYdqWRusMId7l30nBuTMM=",
     "enable-check-update": "N",
-    "allow-auto-update": "N"
+    "allow-auto-update": "N",
+    "enable-udp-punch": "Y",
+    "enable-webrtc": "Y"
   },
   "builtin_settings": {
     "hide-network-settings": "Y",

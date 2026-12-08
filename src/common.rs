@@ -692,6 +692,26 @@ impl Drop for CheckTestNatType {
     }
 }
 
+static LAST_NAT_RETEST: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+/// Trigger a debounced NAT re-classification (e.g., on network change or consecutive
+/// direct-connection failures) so a stale `SYMMETRIC` verdict is not stuck forever.
+pub fn retest_nat_type(reason: &'static str) {
+    let lock = LAST_NAT_RETEST.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut last) = lock.lock() {
+        if let Some(t) = *last {
+            if t.elapsed() < std::time::Duration::from_secs(30) {
+                return;
+            }
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    log::info!("Retesting NAT type (reason: {})", reason);
+    Config::set_nat_type(0);
+    test_nat_type();
+}
+
 pub fn test_nat_type() {
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1351,10 +1371,7 @@ pub fn get_webrtc_enabled() -> bool {
 
 pub fn get_local_option(key: &str) -> String {
     let v = LocalConfig::get_option(key);
-    if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
-        || key == keys::OPTION_ENABLE_WEBRTC
-    {
+    if key == keys::OPTION_ENABLE_IPV6_PUNCH {
         if v.is_empty() {
             if !is_public(&Config::get_rendezvous_server()) {
                 return "N".to_owned();
