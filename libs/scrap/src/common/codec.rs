@@ -930,6 +930,38 @@ impl Quality {
     }
 }
 
+/// Bitrate multiplier for the frame rate a session asked for.
+///
+/// Rates up to 30 leave it at `1.0`, so the bitrate of a session that never
+/// asked for more stays bit-for-bit what it was.
+pub fn fps_scale(fps: u32) -> f32 {
+    (fps.max(30) as f32) / 30.0
+}
+
+/// Bitrate for a session above both 1080p and 30 fps, `None` otherwise.
+///
+/// The presets and the low-rate factor below both tie the budget to the
+/// pixel count alone, so a 4K session ends up with fewer bits per pixel than
+/// a 1080p one. Above both thresholds the budget follows pixels times frame
+/// rate instead, keeping bits per pixel per second at the 1080p value.
+pub fn high_rate_bitrate(
+    width: u32,
+    height: u32,
+    ratio: f32,
+    factor: f32,
+    fps: u32,
+) -> Option<u32> {
+    const ANCHOR_PIXELS: f32 = 1920.0 * 1080.0;
+    const ANCHOR_BITRATE: f32 = 2073.0;
+    const MAX_KBPS: f32 = 50_000.0;
+    let pixels = width as f32 * height as f32;
+    if fps <= 30 || pixels <= ANCHOR_PIXELS {
+        return None;
+    }
+    let base = (base_bitrate(width, height) as f32).max(ANCHOR_BITRATE / ANCHOR_PIXELS * pixels);
+    Some((base * ratio * factor * fps_scale(fps)).min(MAX_KBPS) as u32)
+}
+
 pub fn base_bitrate(width: u32, height: u32) -> u32 {
     const RESOLUTION_PRESETS: &[(u32, u32, u32)] = &[
         (640, 480, 400),     // VGA, 307k pixels
@@ -1111,6 +1143,7 @@ pub fn test_av1() {
                     height,
                     quality,
                     keyframe_interval,
+                    fps: 30,
                 }),
                 i444,
             ) else {
@@ -1158,4 +1191,43 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod fps_scale_tests {
+    use super::{fps_scale, high_rate_bitrate};
+
+    #[test]
+    fn a_session_at_30_fps_keeps_todays_bitrate() {
+        for fps in [1, 24, 30] {
+            assert_eq!(fps_scale(fps), 1.0, "{fps} fps");
+        }
+        for bitrate in [1000u32, 2777, 4775, 9182] {
+            assert_eq!((bitrate as f32) * fps_scale(30), bitrate as f32);
+        }
+    }
+
+    #[test]
+    fn the_multiplier_follows_the_requested_rate() {
+        assert_eq!(fps_scale(60), 2.0);
+        assert_eq!(fps_scale(120), 4.0);
+    }
+
+    #[test]
+    fn a_large_frame_at_a_high_rate_gets_the_1080p_budget_per_pixel() {
+        // 4K Bal H.264 at 60 fps: 2073 kbps per 1920x1080 per 30 fps.
+        assert_eq!(high_rate_bitrate(3840, 2160, 0.67, 2.0, 60), Some(22222));
+        assert_eq!(high_rate_bitrate(3840, 2160, 0.67, 2.0, 120), Some(44445));
+        // VP9 carries no low-rate factor, so it asks for half of H.264.
+        assert_eq!(high_rate_bitrate(3840, 2160, 0.67, 1.0, 60), Some(11111));
+        // 8K exceeds any usable link, so the budget is capped.
+        assert_eq!(high_rate_bitrate(7680, 4320, 1.5, 2.0, 60), Some(50_000));
+    }
+
+    #[test]
+    fn a_small_or_slow_session_stays_on_the_old_model() {
+        assert_eq!(high_rate_bitrate(1920, 1080, 0.67, 2.0, 60), None);
+        assert_eq!(high_rate_bitrate(3840, 2160, 0.67, 2.0, 30), None);
+        assert_eq!(high_rate_bitrate(1920, 1080, 1.5, 2.0, 30), None);
+    }
 }

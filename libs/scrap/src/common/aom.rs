@@ -46,6 +46,7 @@ pub struct AomEncoderConfig {
     pub height: u32,
     pub quality: f32,
     pub keyframe_interval: Option<usize>,
+    pub fps: u32,
 }
 
 pub struct AomEncoder {
@@ -55,6 +56,7 @@ pub struct AomEncoder {
     i444: bool,
     yuvfmt: EncodeYuvFormat,
     force_keyframe: bool,
+    fps: u32,
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -117,7 +119,8 @@ mod webrtc {
         let (q_min, q_max) = AomEncoder::calc_q_values(cfg.quality);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
-        c.rc_target_bitrate = AomEncoder::bitrate(cfg.width as _, cfg.height as _, cfg.quality);
+        c.rc_target_bitrate =
+            AomEncoder::bitrate(cfg.width as _, cfg.height as _, cfg.quality, cfg.fps);
         c.rc_undershoot_pct = 50;
         c.rc_overshoot_pct = 50;
         c.rc_buf_initial_sz = 600;
@@ -230,6 +233,7 @@ impl EncoderApi for AomEncoder {
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
                     force_keyframe: false,
+                    fps: config.fps,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -265,7 +269,7 @@ impl EncoderApi for AomEncoder {
         let (q_min, q_max) = Self::calc_q_values(ratio);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
-        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio, self.fps);
         call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
         Ok(())
     }
@@ -356,9 +360,12 @@ impl AomEncoder {
         }
     }
 
-    fn bitrate(width: u32, height: u32, ratio: f32) -> u32 {
+    fn bitrate(width: u32, height: u32, ratio: f32, fps: u32) -> u32 {
+        if let Some(bitrate) = crate::codec::high_rate_bitrate(width, height, ratio, 1.0, fps) {
+            return bitrate;
+        }
         let bitrate = base_bitrate(width, height) as f32;
-        (bitrate * ratio) as u32
+        ((bitrate * ratio) * crate::codec::fps_scale(fps)) as u32
     }
 
     #[inline]

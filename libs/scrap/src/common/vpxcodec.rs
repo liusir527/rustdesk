@@ -51,6 +51,7 @@ pub struct VpxEncoder {
     i444: bool,
     yuvfmt: EncodeYuvFormat,
     force_keyframe: bool,
+    fps: u32,
 }
 
 pub struct VpxDecoder {
@@ -110,8 +111,12 @@ impl EncoderApi for VpxEncoder {
                 let (q_min, q_max) = Self::calc_q_values(config.quality);
                 c.rc_min_quantizer = q_min;
                 c.rc_max_quantizer = q_max;
-                c.rc_target_bitrate =
-                    Self::bitrate(config.width as _, config.height as _, config.quality);
+                c.rc_target_bitrate = Self::bitrate(
+                    config.width as _,
+                    config.height as _,
+                    config.quality,
+                    config.fps,
+                );
                 // https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vp9/common/vp9_enums.h#29
                 // https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vp8/vp8_cx_iface.c#282
                 c.g_profile = if i444 && config.codec == VpxVideoCodecId::VP9 {
@@ -199,6 +204,7 @@ impl EncoderApi for VpxEncoder {
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
                     force_keyframe: false,
+                    fps: config.fps,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -239,7 +245,7 @@ impl EncoderApi for VpxEncoder {
         let (q_min, q_max) = Self::calc_q_values(ratio);
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
-        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
+        c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio, self.fps);
         call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &c));
         Ok(())
     }
@@ -353,9 +359,12 @@ impl VpxEncoder {
         }
     }
 
-    fn bitrate(width: u32, height: u32, ratio: f32) -> u32 {
+    fn bitrate(width: u32, height: u32, ratio: f32, fps: u32) -> u32 {
+        if let Some(bitrate) = crate::codec::high_rate_bitrate(width, height, ratio, 1.0, fps) {
+            return bitrate;
+        }
         let bitrate = base_bitrate(width, height) as f32;
-        (bitrate * ratio) as u32
+        ((bitrate * ratio) * crate::codec::fps_scale(fps)) as u32
     }
 
     #[inline]
@@ -440,6 +449,8 @@ pub struct VpxEncoderConfig {
     pub codec: VpxVideoCodecId,
     /// keyframe interval
     pub keyframe_interval: Option<usize>,
+    /// Frame rate the session asked for; scales the bitrate above 30.
+    pub fps: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -669,6 +680,7 @@ mod tests {
             quality: 1.5,
             codec: VpxVideoCodecId::VP9,
             keyframe_interval: None,
+            fps: 30,
         });
         <VpxEncoder as EncoderApi>::new(cfg, false).unwrap()
     }
@@ -686,6 +698,22 @@ mod tests {
             Err(e) if e.is::<VpxNoOutput>() => None,
             Err(e) => panic!("encode failed: {:?}", e),
         }
+    }
+
+    #[test]
+    fn a_requested_frame_rate_scales_the_bitrate() {
+        let at_30 = VpxEncoder::bitrate(3840, 2160, 0.67, 30);
+        assert_eq!(at_30, 3350, "the rate a session that asked for 30 fps gets");
+        assert_eq!(
+            VpxEncoder::bitrate(3840, 2160, 0.67, 60),
+            11111,
+            "bits per pixel per second, held at the 1080p value"
+        );
+        assert_eq!(
+            VpxEncoder::bitrate(3840, 2160, 0.67, 1),
+            at_30,
+            "a lower rate does not shrink it"
+        );
     }
 
     #[test]

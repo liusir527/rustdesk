@@ -50,6 +50,7 @@ pub struct HwRamEncoderConfig {
     pub height: usize,
     pub quality: f32,
     pub keyframe_interval: Option<usize>,
+    pub fps: u32,
 }
 
 pub struct HwRamEncoder {
@@ -68,8 +69,13 @@ impl EncoderApi for HwRamEncoder {
         match cfg {
             EncoderCfg::HWRAM(config) => {
                 let rc = Self::rate_control(&config);
-                let mut bitrate =
-                    Self::bitrate(&config.name, config.width, config.height, config.quality);
+                let mut bitrate = Self::bitrate(
+                    &config.name,
+                    config.width,
+                    config.height,
+                    config.quality,
+                    config.fps,
+                );
                 bitrate = Self::check_bitrate_range(&config, bitrate);
                 let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
                 let ctx = EncodeContext {
@@ -80,7 +86,7 @@ impl EncoderApi for HwRamEncoder {
                     pixfmt: DEFAULT_PIXFMT,
                     align: HW_STRIDE_ALIGN as _,
                     kbs: bitrate as i32,
-                    fps: DEFAULT_FPS,
+                    fps: config.fps as i32,
                     gop,
                     quality: DEFAULT_HW_QUALITY,
                     rc,
@@ -179,6 +185,7 @@ impl EncoderApi for HwRamEncoder {
             self.config.width,
             self.config.height,
             ratio,
+            self.config.fps,
         );
         if bitrate > 0 {
             bitrate = Self::check_bitrate_range(&self.config, bitrate);
@@ -251,11 +258,19 @@ impl HwRamEncoder {
         RC_CBR
     }
 
-    pub fn bitrate(name: &str, width: usize, height: usize, ratio: f32) -> u32 {
-        Self::calc_bitrate(width, height, ratio, name.contains("h264"))
+    pub fn bitrate(name: &str, width: usize, height: usize, ratio: f32, fps: u32) -> u32 {
+        Self::calc_bitrate(width, height, ratio, name.contains("h264"), fps)
     }
 
-    pub fn calc_bitrate(width: usize, height: usize, ratio: f32, h264: bool) -> u32 {
+    pub fn calc_bitrate(width: usize, height: usize, ratio: f32, h264: bool, fps: u32) -> u32 {
+        if !cfg!(target_os = "android") {
+            let factor = if h264 { 2.0 } else { 1.5 };
+            if let Some(bitrate) =
+                crate::codec::high_rate_bitrate(width as _, height as _, ratio, factor, fps)
+            {
+                return bitrate;
+            }
+        }
         let base = base_bitrate(width as _, height as _) as f32 * ratio;
         let threshold = 2000.0;
         let decay_rate = 0.001; // 1000 * 0.001 = 1
@@ -279,7 +294,7 @@ impl HwRamEncoder {
                 1.5
             }
         };
-        (base * factor) as u32
+        ((base * factor) * crate::codec::fps_scale(fps)) as u32
     }
 
     pub fn check_bitrate_range(_config: &HwRamEncoderConfig, bitrate: u32) -> u32 {

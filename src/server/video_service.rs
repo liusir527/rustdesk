@@ -65,6 +65,7 @@ use std::{
 pub const OPTION_REFRESH: &'static str = "refresh";
 pub const OPTION_FORCE_KEYFRAME: &'static str = "force_keyframe";
 
+mod frame_trace;
 mod static_refresh;
 
 #[cfg(windows)]
@@ -653,6 +654,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
+    let encoder_fps = video_qos.encoder_fps();
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
@@ -663,6 +665,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         &c,
         sp.name(),
         quality,
+        encoder_fps,
         client_record,
         record_incoming,
         last_portable_service_running,
@@ -678,11 +681,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                 quality,
                 codec: VpxVideoCodecId::VP9,
                 keyframe_interval: None,
+                fps: encoder_fps,
             }));
             setup_encoder(
                 &c,
                 sp.name(),
                 quality,
+                encoder_fps,
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -693,6 +698,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     };
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
+    let encoder_created_at = Instant::now();
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
         if let Err(e) = check_change_scale(encoder.is_hardware()) {
@@ -705,13 +711,31 @@ fn run(vs: VideoService) -> ResultType<()> {
         .lock()
         .unwrap()
         .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+    VIDEO_QOS.lock().unwrap().set_display_fps_cap(
+        &sp.name(),
+        (!encoder.is_hardware())
+            .then(|| super::video_qos::software_fps_cap(c.width, c.height))
+            .flatten(),
+    );
     log::info!("initial quality: {quality:?}");
+    log::trace!(
+        target: "video_pipeline",
+        "video_encoder_trace stream={} width={} height={} hardware={} encoder_fps={} config={:?}",
+        sp.name(),
+        c.width,
+        c.height,
+        encoder.is_hardware(),
+        encoder_fps,
+        encoder_cfg,
+    );
 
     if sp.is_option_true(OPTION_REFRESH) {
         sp.set_option_bool(OPTION_REFRESH, false);
     }
 
     let mut frame_controller = VideoFrameController::new(display_idx);
+    // Only used above 30 fps, where the pacing error of `sleep` is what limits the frame rate.
+    let mut next_frame_at = time::Instant::now();
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -758,6 +782,11 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut second_instant,
             &sp.name(),
         )?;
+        let wanted_fps = VIDEO_QOS.lock().unwrap().encoder_fps();
+        if encoder_fps_switch_due(encoder_fps, wanted_fps, encoder_created_at, Instant::now()) {
+            log::info!("switch due to fps changed, {encoder_fps} -> {wanted_fps}");
+            bail!("SWITCH");
+        }
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from by max_fail_times in handle_one_frame.
@@ -816,7 +845,15 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        let fetch_timer = frame_trace::StageTimer::start();
+        let captured = c.frame(spf);
+        fetch_timer.finish(&sp, ms, "fetch", || match &captured {
+            Ok(frame) if frame.valid() => "frame",
+            Ok(_) => "invalid",
+            Err(err) if err.kind() == WouldBlock => "would_block",
+            Err(_) => "error",
+        });
+        let res = match captured {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
@@ -871,7 +908,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                         sp.set_option_bool(OPTION_FORCE_KEYFRAME, false);
                         encoder.force_keyframe();
                     }
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    let convert_timer = frame_trace::StageTimer::start();
+                    let converted = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data);
+                    convert_timer.finish(&sp, ms, "convert", || {
+                        if converted.is_ok() {
+                            "ok"
+                        } else {
+                            "error"
+                        }
+                    });
+                    let frame = converted?;
                     static_refresh.on_frame(&frame);
                     let result = handle_one_frame(
                         display_idx,
@@ -1029,8 +1075,15 @@ fn run(vs: VideoService) -> ResultType<()> {
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
         log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
+        if encoder_fps <= super::video_qos::FPS {
+            if elapsed < spf {
+                std::thread::sleep(spf - elapsed);
+            }
+        } else {
+            // Past 30 fps the error `sleep` adds is a frame rate loss on its own, so wait against a
+            // fixed clock instead and let a slow cycle show up as skipped slots.
+            next_frame_at = advance_deadline(next_frame_at, spf, time::Instant::now());
+            sleep_until(next_frame_at);
         }
     }
 
@@ -1073,6 +1126,7 @@ fn setup_encoder(
     c: &CapturerInfo,
     name: String,
     quality: f32,
+    fps: u32,
     client_record: bool,
     record_incoming: bool,
     last_portable_service_running: bool,
@@ -1089,6 +1143,7 @@ fn setup_encoder(
         &c,
         name.to_string(),
         quality,
+        fps,
         client_record || record_incoming,
         last_portable_service_running,
         source,
@@ -1105,6 +1160,7 @@ fn get_encoder_config(
     c: &CapturerInfo,
     _name: String,
     quality: f32,
+    fps: u32,
     record: bool,
     _portable_service: bool,
     _source: VideoSource,
@@ -1130,6 +1186,7 @@ fn get_encoder_config(
                     quality,
                     feature,
                     keyframe_interval,
+                    fps,
                 });
             }
             #[cfg(feature = "hwcodec")]
@@ -1141,6 +1198,7 @@ fn get_encoder_config(
                     height: c.height,
                     quality,
                     keyframe_interval,
+                    fps,
                 });
             }
             EncoderCfg::VPX(VpxEncoderConfig {
@@ -1149,6 +1207,7 @@ fn get_encoder_config(
                 quality,
                 codec: VpxVideoCodecId::VP9,
                 keyframe_interval,
+                fps,
             })
         }
         format @ (CodecFormat::VP8 | CodecFormat::VP9) => EncoderCfg::VPX(VpxEncoderConfig {
@@ -1161,12 +1220,14 @@ fn get_encoder_config(
                 VpxVideoCodecId::VP9
             },
             keyframe_interval,
+            fps,
         }),
         CodecFormat::AV1 => EncoderCfg::AOM(AomEncoderConfig {
             width: c.width as _,
             height: c.height as _,
             quality,
             keyframe_interval,
+            fps,
         }),
         _ => EncoderCfg::VPX(VpxEncoderConfig {
             width: c.width as _,
@@ -1174,6 +1235,7 @@ fn get_encoder_config(
             quality,
             codec: VpxVideoCodecId::VP9,
             keyframe_interval,
+            fps,
         }),
     }
 }
@@ -1272,6 +1334,51 @@ fn check_privacy_mode_changed(
     Ok(())
 }
 
+// The encoder only takes its frame rate at construction, so a mid-session change means a restart.
+// The viewer's automatic fps control adjusts every few seconds, so only a switch that crosses 30 -
+// where the bitrate model changes shape - is worth one, and not on a fresh encoder.
+const ENCODER_FPS_SWITCH_INTERVAL: Duration = Duration::from_secs(30);
+
+#[inline]
+fn encoder_fps_switch_due(applied: u32, wanted: u32, created_at: Instant, now: Instant) -> bool {
+    // Both sides of 30 cost nothing to get wrong: up to 30 the bitrate ignores the rate, above it
+    // the model scales with the rate continuously.
+    let crosses_30 = |fps: u32| fps > super::video_qos::FPS;
+    if applied == wanted || crosses_30(applied) == crosses_30(wanted) {
+        return false;
+    }
+    now.saturating_duration_since(created_at) >= ENCODER_FPS_SWITCH_INTERVAL
+}
+
+// Next frame slot on a fixed clock. A cycle that overran its interval skips the slots that are
+// already gone instead of bursting to catch up, so the frame rate degrades instead of stuttering.
+fn advance_deadline(previous: time::Instant, spf: Duration, now: time::Instant) -> time::Instant {
+    let mut next = previous + spf;
+    while next <= now {
+        next += spf;
+    }
+    next
+}
+
+// `sleep` wakes up several ms late on every platform we ship on, which at 60 fps costs more than
+// the whole frame budget. Sleep the bulk of the wait and spin the last stretch, so the deadline is
+// actually met.
+fn sleep_until(deadline: time::Instant) {
+    const SPIN_MARGIN: Duration = Duration::from_millis(6);
+    loop {
+        let Some(rest) = deadline.checked_duration_since(time::Instant::now()) else {
+            return;
+        };
+        if rest <= SPIN_MARGIN {
+            while time::Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+            return;
+        }
+        std::thread::sleep(rest - SPIN_MARGIN);
+    }
+}
+
 #[inline]
 fn refresh_allowed(unfed: bool, warmed_up: bool, latency_free: bool) -> bool {
     // Only VideoToolbox has been seen to need this; other platforms keep refreshing as before.
@@ -1305,7 +1412,15 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
-    match encoder.encode_to_message(frame, ms) {
+    let encode_timer = frame_trace::StageTimer::start();
+    let encoded = encoder.encode_to_message(frame, ms);
+    encode_timer.finish(sp, ms, "encode", || match &encoded {
+        Ok(vf) if vf.union.is_none() => "no_output",
+        Ok(_) => "output",
+        Err(e) if e.is::<scrap::VpxNoOutput>() => "no_output",
+        Err(_) => "error",
+    });
+    match encoded {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
@@ -1317,7 +1432,9 @@ fn handle_one_frame(
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, width, height));
+            let send_timer = frame_trace::StageTimer::start();
             send_conn_ids = sp.send_video_frame(msg);
+            send_timer.finish(sp, ms, "send", || "enqueued");
         }
         Err(e) => {
             vpx_no_output = e.is::<scrap::VpxNoOutput>();
@@ -1593,5 +1710,62 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn encoder_fps_switch_only_when_crossing_30() {
+        use super::encoder_fps_switch_due;
+        use std::time::{Duration, Instant};
+
+        let created = Instant::now();
+        let later = created + Duration::from_secs(60);
+        assert!(encoder_fps_switch_due(30, 60, created, later));
+        assert!(encoder_fps_switch_due(60, 30, created, later));
+        assert!(!encoder_fps_switch_due(60, 60, created, later));
+        // The automatic fps control moves within one side of 30 every few seconds; neither
+        // number changes the bitrate model, so no restart.
+        assert!(!encoder_fps_switch_due(24, 27, created, later));
+        assert!(!encoder_fps_switch_due(60, 120, created, later));
+    }
+
+    #[test]
+    fn encoder_fps_switch_waits_for_the_restart_guard() {
+        use super::{encoder_fps_switch_due, ENCODER_FPS_SWITCH_INTERVAL};
+        use std::time::Instant;
+
+        let created = Instant::now();
+        let just_after = created + ENCODER_FPS_SWITCH_INTERVAL / 2;
+        assert!(!encoder_fps_switch_due(30, 60, created, just_after));
+        let after_guard = created + ENCODER_FPS_SWITCH_INTERVAL;
+        assert!(encoder_fps_switch_due(30, 60, created, after_guard));
+    }
+
+    #[test]
+    fn frame_clock_keeps_the_interval_and_skips_what_it_missed() {
+        use super::advance_deadline;
+        use std::time::{Duration, Instant};
+
+        let spf = Duration::from_micros(16_667);
+        let start = Instant::now();
+        // On time: exactly one interval further, so the long-term rate is the requested one.
+        assert_eq!(advance_deadline(start, spf, start + spf / 2), start + spf);
+        assert_eq!(advance_deadline(start, spf, start + spf), start + spf * 2);
+        // A cycle that overran by three intervals does not burst to catch up.
+        let late = start + spf * 4 + spf / 3;
+        assert_eq!(advance_deadline(start, spf, late), start + spf * 5);
+    }
+
+    #[test]
+    fn frame_clock_is_bounded_when_the_interval_changes() {
+        use super::advance_deadline;
+        use std::time::{Duration, Instant};
+
+        // spf drops from 33 ms to 16 ms mid-session: the next slot is one new interval away, never
+        // a catch-up burst of the whole gap the old interval left behind.
+        let previous = Instant::now();
+        let now = previous + Duration::from_micros(20_000);
+        let next = advance_deadline(previous, Duration::from_micros(16_667), now);
+        assert!(next > now);
+        assert_eq!(next - previous, Duration::from_micros(16_667) * 2);
     }
 }

@@ -20,6 +20,15 @@ path = "src/naming.rs"
 name = "service"
 path = "src/service.rs"
 
+# Benchmarks for the capture and encode path: they need the hardware encoder bindings to build.
+[[example]]
+name = "capture-bench"
+required-features = ["hwcodec"]
+
+[[example]]
+name = "encode-bench"
+required-features = ["hwcodec"]
+
 [features]
 inline = []
 use_samplerate = ["samplerate", "libsamplerate-sys"]

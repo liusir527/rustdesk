@@ -21,13 +21,14 @@ const USAGE: &'static str = "
 Codec benchmark.
 
 Usage:
-  benchmark [--count=COUNT] [--quality=QUALITY] [--i444]
+  benchmark [--count=COUNT] [--quality=QUALITY] [--fps=FPS] [--i444]
   benchmark (-h | --help)
 
 Options:
   -h --help             Show this screen.
   --count=COUNT         Capture frame count [default: 100].
   --quality=QUALITY     Video quality [default: 1.0].
+  --fps=FPS             Frame rate to encode and to pace capture at [default: 30].
   --i444                I444.
 ";
 
@@ -35,6 +36,7 @@ Options:
 struct Args {
     flag_count: usize,
     flag_quality: f32,
+    flag_fps: u32,
     flag_i444: bool,
 }
 
@@ -44,6 +46,7 @@ fn main() {
         .and_then(|d| d.deserialize())
         .unwrap_or_else(|e| e.exit());
     let quality = args.flag_quality;
+    let fps = args.flag_fps.max(1);
     let yuv_count = args.flag_count;
     let mut index = 0;
     let mut displays = Display::all().unwrap();
@@ -59,8 +62,8 @@ fn main() {
     let height = c.height();
 
     println!(
-        "benchmark {}x{} quality:{:?}, i444:{:?}",
-        width, height, quality, args.flag_i444
+        "benchmark {}x{} quality:{:?}, fps:{}, i444:{:?}",
+        width, height, quality, fps, args.flag_i444
     );
     [VP8, VP9].map(|codec| {
         test_vpx(
@@ -69,14 +72,23 @@ fn main() {
             width,
             height,
             quality,
+            fps,
             yuv_count,
             if codec == VP8 { false } else { args.flag_i444 },
         )
     });
-    test_av1(&mut c, width, height, quality, yuv_count, args.flag_i444);
+    test_av1(
+        &mut c,
+        width,
+        height,
+        quality,
+        fps,
+        yuv_count,
+        args.flag_i444,
+    );
     #[cfg(feature = "hwcodec")]
     {
-        hw::test(&mut c, width, height, quality, yuv_count);
+        hw::test(&mut c, width, height, quality, fps, yuv_count);
     }
 }
 
@@ -86,6 +98,7 @@ fn test_vpx(
     width: usize,
     height: usize,
     quality: f32,
+    fps: u32,
     yuv_count: usize,
     i444: bool,
 ) {
@@ -95,7 +108,9 @@ fn test_vpx(
         quality,
         codec: codec_id,
         keyframe_interval: None,
+        fps,
     });
+    let frame_timeout = Duration::from_millis((1000 / fps as u64).max(1));
     let mut encoder = VpxEncoder::new(config, i444).unwrap();
     let mut vpxs = vec![];
     let start = Instant::now();
@@ -105,7 +120,7 @@ fn test_vpx(
     let mut counter = 0;
     let mut time_sum = Duration::ZERO;
     loop {
-        match c.frame(std::time::Duration::from_millis(30)) {
+        match c.frame(frame_timeout) {
             Ok(frame) => {
                 let tmp_timer = Instant::now();
                 let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data).unwrap();
@@ -165,6 +180,7 @@ fn test_av1(
     width: usize,
     height: usize,
     quality: f32,
+    fps: u32,
     yuv_count: usize,
     i444: bool,
 ) {
@@ -173,7 +189,9 @@ fn test_av1(
         height: height as _,
         quality,
         keyframe_interval: None,
+        fps,
     });
+    let frame_timeout = Duration::from_millis((1000 / fps as u64).max(1));
     let mut encoder = AomEncoder::new(config, i444).unwrap();
     let start = Instant::now();
     let mut size = 0;
@@ -183,7 +201,7 @@ fn test_av1(
     let mut counter = 0;
     let mut time_sum = Duration::ZERO;
     loop {
-        match c.frame(std::time::Duration::from_millis(30)) {
+        match c.frame(frame_timeout) {
             Ok(frame) => {
                 let tmp_timer = Instant::now();
                 let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data).unwrap();
@@ -234,14 +252,21 @@ mod hw {
 
     use super::*;
 
-    pub fn test(c: &mut Capturer, width: usize, height: usize, quality: f32, yuv_count: usize) {
+    pub fn test(
+        c: &mut Capturer,
+        width: usize,
+        height: usize,
+        quality: f32,
+        fps: u32,
+        yuv_count: usize,
+    ) {
         let mut h264s = Vec::new();
         let mut h265s = Vec::new();
         if let Some(info) = HwRamEncoder::try_get(CodecFormat::H264) {
-            test_encoder(width, height, quality, info, c, yuv_count, &mut h264s);
+            test_encoder(width, height, quality, fps, info, c, yuv_count, &mut h264s);
         }
         if let Some(info) = HwRamEncoder::try_get(CodecFormat::H265) {
-            test_encoder(width, height, quality, info, c, yuv_count, &mut h265s);
+            test_encoder(width, height, quality, fps, info, c, yuv_count, &mut h265s);
         }
         test_decoder(CodecFormat::H264, &h264s);
         test_decoder(CodecFormat::H265, &h265s);
@@ -251,11 +276,13 @@ mod hw {
         width: usize,
         height: usize,
         quality: f32,
+        fps: u32,
         info: CodecInfo,
         c: &mut Capturer,
         yuv_count: usize,
         h26xs: &mut Vec<Vec<u8>>,
     ) {
+        let frame_timeout = Duration::from_millis((1000 / fps as u64).max(1));
         let mut encoder = HwRamEncoder::new(
             EncoderCfg::HWRAM(HwRamEncoderConfig {
                 name: info.name.clone(),
@@ -264,6 +291,7 @@ mod hw {
                 height,
                 quality,
                 keyframe_interval: None,
+                fps,
             }),
             false,
         )
@@ -276,7 +304,7 @@ mod hw {
         let mut time_sum = Duration::ZERO;
         let start = std::time::Instant::now();
         loop {
-            match c.frame(std::time::Duration::from_millis(30)) {
+            match c.frame(frame_timeout) {
                 Ok(frame) => {
                     let tmp_timer = Instant::now();
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data).unwrap();

@@ -45,6 +45,7 @@ pub struct VRamEncoderConfig {
     pub quality: f32,
     pub feature: FeatureContext,
     pub keyframe_interval: Option<usize>,
+    pub fps: u32,
 }
 
 pub struct VRamEncoder {
@@ -66,6 +67,7 @@ impl EncoderApi for VRamEncoder {
                     config.width,
                     config.height,
                     config.quality,
+                    config.fps,
                 );
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
                 let ctx = EncodeContext {
@@ -75,7 +77,7 @@ impl EncoderApi for VRamEncoder {
                         width: config.width as _,
                         height: config.height as _,
                         kbitrate: bitrate as _,
-                        framerate: 30,
+                        framerate: config.fps as _,
                         gop,
                     },
                 };
@@ -169,6 +171,7 @@ impl EncoderApi for VRamEncoder {
             self.ctx.d.width as _,
             self.ctx.d.height as _,
             ratio,
+            self.ctx.d.framerate as _,
         );
         if bitrate > 0 {
             if self.encoder.set_bitrate((bitrate) as _).is_ok() {
@@ -284,8 +287,14 @@ impl VRamEncoder {
         }
     }
 
-    pub fn bitrate(fmt: DataFormat, width: usize, height: usize, ratio: f32) -> u32 {
-        crate::hwcodec::HwRamEncoder::calc_bitrate(width, height, ratio, fmt == DataFormat::H264)
+    pub fn bitrate(fmt: DataFormat, width: usize, height: usize, ratio: f32, fps: u32) -> u32 {
+        crate::hwcodec::HwRamEncoder::calc_bitrate(
+            width,
+            height,
+            ratio,
+            fmt == DataFormat::H264,
+            fps,
+        )
     }
 
     pub fn set_not_use(video_service_name: String, not_use: bool) {

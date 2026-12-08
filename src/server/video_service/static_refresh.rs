@@ -236,7 +236,14 @@ impl<'a> StaticRefresh<'a> {
                 Ok(())
             })?;
 
+            let encode_timer = super::frame_trace::StageTimer::start();
             let result = encoder.encode_to_message(frame, ms);
+            encode_timer.finish(self.sp, ms, "static_encode", || match &result {
+                Ok(vf) if vf.union.is_none() => "no_output",
+                Ok(_) => "output",
+                Err(error) if error.is::<scrap::VpxNoOutput>() => "no_output",
+                Err(_) => "error",
+            });
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
                 Instant::now()
             } else {
@@ -283,7 +290,9 @@ impl<'a> StaticRefresh<'a> {
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, self.width, self.height));
+            let send_timer = super::frame_trace::StageTimer::start();
             let send_conn_ids = self.sp.send_video_frame(msg);
+            send_timer.finish(self.sp, ms, "static_send", || "enqueued");
             frame_controller.set_send(now, send_conn_ids);
             // Static refinement must not count as motion for adaptive bitrate.
         }
@@ -320,6 +329,7 @@ mod tests {
             quality: BR_BALANCED,
             codec: VpxVideoCodecId::VP9,
             keyframe_interval: None,
+            fps: 30,
         });
         StaticRefresh::new(
             source,
@@ -750,6 +760,7 @@ mod tests {
                 height: 1080,
                 quality: BR_BALANCED,
                 keyframe_interval: None,
+                fps: 30,
             });
             let codec_format = if name.starts_with("hevc_") {
                 CodecFormat::H265
@@ -790,6 +801,7 @@ mod tests {
                 height: 1080,
                 quality: BR_BALANCED,
                 keyframe_interval: None,
+                fps: 30,
                 feature: serde_json::from_value(serde_json::json!({
                     "driver": "FFMPEG",
                     "vendor": vendor,

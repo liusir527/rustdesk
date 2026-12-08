@@ -1,0 +1,186 @@
+{
+  "label": "lan1920-60-trace",
+  "started": "2026-12-08T23:31:44.323290+08:00",
+  "duration_s": 60,
+  "stage_us": {
+    "fetch:frame": {
+      "n": 3593,
+      "min": 638,
+      "median": 873,
+      "p95": 1131,
+      "max": 33481
+    },
+    "convert:ok": {
+      "n": 3593,
+      "min": 656,
+      "median": 784,
+      "p95": 913,
+      "max": 10022
+    },
+    "encode:output": {
+      "n": 3594,
+      "min": 352,
+      "median": 448.0,
+      "p95": 587,
+      "max": 9092
+    },
+    "send:enqueued": {
+      "n": 3594,
+      "min": 1,
+      "median": 4.0,
+      "p95": 8,
+      "max": 73
+    },
+    "fetch:would_block": {
+      "n": 1,
+      "min": 0,
+      "median": 0,
+      "p95": 0,
+      "max": 0
+    }
+  },
+  "outcomes": {
+    "fetch:frame": 3593,
+    "convert:ok": 3593,
+    "encode:output": 3594,
+    "send:enqueued": 3594,
+    "fetch:would_block": 1
+  },
+  "qos_target_fps": {
+    "n": 60,
+    "min": 60,
+    "median": 60.0,
+    "p95": 60,
+    "max": 60
+  },
+  "quality_ratios": [
+    2.0
+  ],
+  "server_enqueue_frames_per_second": {
+    "n": 60,
+    "min": 56,
+    "median": 60.0,
+    "p95": 60,
+    "max": 60
+  },
+  "fresh_capture_frames_per_second": {
+    "n": 60,
+    "min": 55,
+    "median": 60.0,
+    "p95": 60,
+    "max": 60
+  },
+  "server_enqueue_bins": [
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    56,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    60,
+    57,
+    59,
+    60,
+    60,
+    60,
+    60,
+    60
+  ],
+  "server_cpu_percent_ps_samples": {
+    "n": 60,
+    "min": 32.9,
+    "median": 39.349999999999994,
+    "p95": 41.3,
+    "max": 46.5
+  },
+  "direct_socket_egress_bytes_per_second": {
+    "n": 60,
+    "min": 206484,
+    "median": 224873.0,
+    "p95": 372305,
+    "max": 488556
+  },
+  "direct_socket_egress_mean_mbps": 1.9686,
+  "encoder_changes": [],
+  "option_changes": [],
+  "limits": [
+    "server enqueue rate is not client receive/render FPS",
+    "socket egress includes audio, control, encryption and framing",
+    "ps CPU samples are approximate",
+    "trace logging is enabled"
+  ],
+  "validity": "stable_1920x1200_h265_60_quality_2_trace_on",
+  "client_observed": {
+    "fps_range": [
+      57,
+      59
+    ],
+    "latency_ms_range": [
+      5,
+      30
+    ],
+    "text_quality": "clear",
+    "speed_reported_verbatim": "220kbs",
+    "device": "Huawei nova 9",
+    "hardware_decoding_enabled_reported": true
+  },
+  "direct_socket_count_range": [
+    1,
+    1
+  ],
+  "configuration_before_window": {
+    "width": 1920,
+    "height": 1200,
+    "codec": "H265",
+    "encoder": "hevc_videotoolbox",
+    "hardware": true,
+    "encoder_fps": 60,
+    "quality_ratio": 2.0
+  }
+}

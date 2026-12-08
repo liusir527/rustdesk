@@ -54,6 +54,22 @@ pub const MAX_FPS: u32 = 120;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 
+/// A software encoder is not asked for more than the base rate once the frame
+/// size passes what it can sustain at a viewer's higher requested rate.
+///
+/// Measured on an Apple M2 with the VP9 software encoder, one frame per size:
+/// 2560x1440 → 16.6 ms, 2560x1600 → 18.4 ms, but 2880x1800 → 55 ms and
+/// 3840x2160 → 55 ms. The cost is not linear in the pixel count — it steps up
+/// somewhere between 4.1 and 5.2 megapixels — so only the sizes past that step
+/// are capped; below it the encoder already outruns what a viewer asks for and
+/// leaving it alone keeps 1080p/1440p software sessions running as before.
+/// How far below the base rate a particular machine has to fall is left to the
+/// existing delay-driven fps control, since encoder throughput depends on the
+/// codec thread count and the load at least as much as on the frame size.
+pub fn software_fps_cap(width: usize, height: usize) -> Option<u32> {
+    (width.saturating_mul(height) > 4_500_000).then_some(FPS)
+}
+
 // Bitrate ratio constants for different quality levels
 const BR_MAX: f32 = 40.0; // 2000 * 2 / 100
 const BR_MIN: f32 = 0.2;
@@ -285,6 +301,7 @@ impl UserData {
 struct DisplayData {
     send_counter: usize, // Number of times encode during period
     support_changing_quality: bool,
+    fps_cap: Option<u32>, // What the encoder built for this display can sustain
 }
 
 // Main QoS controller structure
@@ -381,6 +398,14 @@ impl VideoQoS {
     pub fn set_support_changing_quality(&mut self, video_service_name: &str, support: bool) {
         if let Some(display) = self.displays.get_mut(video_service_name) {
             display.support_changing_quality = support;
+        }
+    }
+
+    /// Record how many frames per second the encoder behind this display keeps up with.
+    /// A viewer's own limit is still applied on top.
+    pub fn set_display_fps_cap(&mut self, video_service_name: &str, fps: Option<u32>) {
+        if let Some(display) = self.displays.get_mut(video_service_name) {
+            display.fps_cap = fps.map(|fps| fps.clamp(MIN_FPS, MAX_FPS));
         }
     }
 
@@ -663,14 +688,30 @@ impl VideoQoS {
         }
     }
 
+    /// Frame rate the encoders should be configured for: the smallest cap
+    /// among the connected viewers, never below the rate encoders have
+    /// always been given.
+    pub fn encoder_fps(&self) -> u32 {
+        self.highest_fps().max(FPS)
+    }
+
     #[inline]
     fn highest_fps(&self) -> u32 {
-        self.users
+        let viewers = self
+            .users
             .values()
             .map(|u| u.fps_cap())
             .min()
-            .unwrap_or(FPS)
-            .clamp(MIN_FPS, MAX_FPS)
+            .unwrap_or(FPS);
+        // A display whose encoder cannot sustain the rate a viewer asked for drags the
+        // stream down with it; one without a cap leaves the viewer's rate alone.
+        let displays = self
+            .displays
+            .values()
+            .filter_map(|d| d.fps_cap)
+            .min()
+            .unwrap_or(MAX_FPS);
+        viewers.min(displays).clamp(MIN_FPS, MAX_FPS)
     }
 
     // Get latest quality settings from all users
@@ -971,6 +1012,7 @@ mod tests {
 
     mod adaptation;
     mod baseline;
+    mod encoder;
     mod jitter;
     mod recovery;
     mod sim;

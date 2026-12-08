@@ -1,0 +1,160 @@
+{
+  "label": "lan1920-60-traceoff",
+  "started": "2026-12-08T23:36:10.203159+08:00",
+  "duration_s": 60,
+  "stage_us": {},
+  "outcomes": {},
+  "qos_target_fps": {
+    "n": 69,
+    "min": 16,
+    "median": 59,
+    "p95": 59,
+    "max": 59
+  },
+  "quality_ratios": [
+    1.0,
+    2.0
+  ],
+  "server_enqueue_frames_per_second": null,
+  "fresh_capture_frames_per_second": null,
+  "server_enqueue_bins": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "server_cpu_percent_ps_samples": {
+    "n": 60,
+    "min": 4.6,
+    "median": 33.25,
+    "p95": 39.1,
+    "max": 41.0
+  },
+  "direct_socket_egress_bytes_per_second": {
+    "n": 60,
+    "min": 23646,
+    "median": 250957.5,
+    "p95": 429874,
+    "max": 481157
+  },
+  "direct_socket_egress_mean_mbps": 2.0455,
+  "encoder_changes": [],
+  "option_changes": [
+    {
+      "custom_fps": 0,
+      "image_quality": "NotSet",
+      "custom_image_quality": 0
+    },
+    {
+      "custom_fps": 22,
+      "image_quality": "NotSet",
+      "custom_image_quality": 0
+    },
+    {
+      "custom_fps": 60,
+      "image_quality": "NotSet",
+      "custom_image_quality": 0
+    },
+    {
+      "custom_fps": 0,
+      "image_quality": "NotSet",
+      "custom_image_quality": 12800
+    },
+    {
+      "custom_fps": 31,
+      "image_quality": "NotSet",
+      "custom_image_quality": 0
+    }
+  ],
+  "limits": [
+    "server enqueue rate is not client receive/render FPS",
+    "socket egress includes audio, control, encryption and framing",
+    "ps CPU samples are approximate",
+    "trace logging is enabled"
+  ],
+  "validity": "observational_only_second_connection_joined_and_quality_changed",
+  "client_observed": {
+    "fps": 59,
+    "latency_ms_range": [
+      5,
+      70
+    ],
+    "network_comment": "user suspects Wi-Fi jitter; cause not verified"
+  },
+  "controlled_overhead_comparison_valid": false,
+  "direct_socket_count_range": [
+    1,
+    1
+  ],
+  "configuration_before_window": {
+    "width": 1920,
+    "height": 1200,
+    "codec": "H265",
+    "encoder": "hevc_videotoolbox",
+    "hardware": true,
+    "encoder_fps": 60,
+    "quality_ratio": 2.0
+  },
+  "observed_confounds": [
+    "second viewer joined at 23:37:01",
+    "encoder rebuilt with fps=30",
+    "quality ratio changed from 2.0 to 1.0",
+    "not valid for causal CPU or latency comparison"
+  ]
+}
