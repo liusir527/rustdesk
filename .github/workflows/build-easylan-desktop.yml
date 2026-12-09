@@ -37,7 +37,7 @@ jobs:
   build-windows-x64:
     name: ${{ matrix.preset.name }} - Windows x64
     needs: [generate-bridge, build-RustDeskTempTopMostWindow]
-    runs-on: [self-hosted, win-build]
+    runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
